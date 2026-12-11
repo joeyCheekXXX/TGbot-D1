@@ -59,6 +59,28 @@ const USER_UPDATE_FIELDS = new Set([
 let migrationPromise = null;
 let botCommandsPromise = null;
 
+// 老版本安装时只订阅了消息和按钮。沿用当前 Webhook 地址、交付 IP 和密钥。
+async function ensureSourceGroupSubscription(env) {
+  const key = 'source_groups_webhook_v1';
+  if (await dbConfigGet(key, env)) return;
+  let info = await telegramApi(env.BOT_TOKEN, 'getWebhookInfo');
+  if (!info.url) return;
+  if (info.allowed_updates?.length && !info.allowed_updates.includes('my_chat_member')) {
+    await telegramApi(env.BOT_TOKEN, 'setWebhook', {
+      url: info.url,
+      ip_address: info.ip_address,
+      max_connections: info.max_connections,
+      secret_token: env.WEBHOOK_SECRET,
+      allowed_updates: [...info.allowed_updates, 'my_chat_member']
+    });
+    info = await telegramApi(env.BOT_TOKEN, 'getWebhookInfo');
+  }
+  if (!info.url || (info.allowed_updates?.length && !info.allowed_updates.includes('my_chat_member'))) {
+    throw new Error('入群事件订阅尚未生效');
+  }
+  await dbConfigPut(key, JSON.stringify(info.allowed_updates || []), env);
+}
+
 async function ensureBotCommands(env) {
   if (botCommandsPromise) {
     return botCommandsPromise;
@@ -91,11 +113,13 @@ async function ensureBotCommands(env) {
 }
       ]
     }
-  ).catch((error) => {
+  ).then(() => ensureSourceGroupSubscription(env))
+    .then(() => reconcileSourceGroupMembers(env))
+    .catch((error) => {
     botCommandsPromise = null;
 
     console.error(
-      '注册机器人命令失败：',
+      '配置机器人命令或入群通知失败：',
       error?.message || error
     );
   });
@@ -431,13 +455,14 @@ async function telegramApi(
 /*                                数据库迁移                                    */
 /* -------------------------------------------------------------------------- */
 
-async function ensureUserColumn(
+async function ensureColumn(
   env,
+  tableName,
   columnName,
   definition
 ) {
   const result = await env.TG_BOT_DB.prepare(
-    'PRAGMA table_info(users)'
+    `PRAGMA table_info(${tableName})`
   ).all();
 
   const columns = result?.results || [];
@@ -447,7 +472,7 @@ async function ensureUserColumn(
 
   if (!exists) {
     await env.TG_BOT_DB.prepare(
-      `ALTER TABLE users ADD COLUMN ` +
+      `ALTER TABLE ${tableName} ADD COLUMN ` +
       `${columnName} ${definition}`
     ).run();
   }
@@ -493,6 +518,13 @@ async function dbMigrate(env) {
     )
     `,
     `
+    CREATE TABLE IF NOT EXISTS source_groups (
+      chat_id TEXT PRIMARY KEY NOT NULL,
+      topic_id INTEGER UNIQUE,
+      creating_at INTEGER NOT NULL DEFAULT 0
+    )
+    `,
+    `
     CREATE TABLE IF NOT EXISTS processed_updates (
       update_id TEXT PRIMARY KEY NOT NULL,
       processed_at INTEGER NOT NULL
@@ -519,17 +551,25 @@ async function dbMigrate(env) {
   );
 
   // 兼容旧数据库结构
-  await ensureUserColumn(
+  await ensureColumn(
     env,
+    'users',
     'topic_creating',
     'INTEGER NOT NULL DEFAULT 0'
   );
 
-  await ensureUserColumn(
+  await ensureColumn(
     env,
+    'users',
     'topic_lock_at',
     'INTEGER'
   );
+
+  // 升级前手工登记的来源群继续启用。自动发现总是显式写入 pending。
+  await ensureColumn(env, 'source_groups', 'title', "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(env, 'source_groups', 'state', "TEXT NOT NULL DEFAULT 'enabled'");
+  await ensureColumn(env, 'source_groups', 'bot_present', 'INTEGER');
+  await ensureColumn(env, 'source_groups', 'membership_order', "TEXT NOT NULL DEFAULT ''");
 }
 
 async function ensureMigration(env) {
@@ -2308,6 +2348,7 @@ async function showMainMenu(
             'config:menu:authorized'
         }
       ],
+      [{ text: '来源群管理', callback_data: 'config:groups:list:0' }],
       [
         {
           text: '🔄 刷新主菜单',
@@ -2323,6 +2364,140 @@ async function showMainMenu(
     text,
     reply_markup
   });
+}
+
+const SOURCE_GROUP_STATES = {
+  pending: '待启用',
+  enabled: '转发中',
+  paused: '已暂停'
+};
+
+function sourceGroupStatus(group) {
+  if (group.bot_present === 0) return '已移出';
+  if (group.bot_present === null) return '群成员状态待确认';
+  return SOURCE_GROUP_STATES[group.state];
+}
+
+async function handleSourceGroupMenu(chatId, messageId, action, value, pageValue, env, confirmedMembership) {
+  const db = env.TG_BOT_DB;
+  const page = Number(action === 'list' ? value : pageValue);
+  if (!Number.isSafeInteger(page) || page < 0) return;
+
+  const rows = [];
+  let text = '<b>来源群管理</b>';
+  if (action === 'list') {
+    const { results } = await db.prepare(
+      'SELECT chat_id, title, state, bot_present FROM source_groups WHERE chat_id != ? ' +
+      'ORDER BY chat_id LIMIT ? OFFSET ?'
+    ).bind(String(env.ADMIN_GROUP_ID), RULE_PAGE_SIZE + 1, page * RULE_PAGE_SIZE).all();
+    text += results.length ? '\n选择群组以管理转发。' : '\n暂无来源群。把机器人加入群后，点击刷新。';
+    for (const group of results.slice(0, RULE_PAGE_SIZE)) {
+      rows.push([{
+        text: `${sourceGroupStatus(group)} · ${group.title || group.chat_id}`,
+        callback_data: `config:groups:view:${group.chat_id}:${page}`
+      }]);
+    }
+    const nav = [];
+    if (page > 0) nav.push({ text: '上一页', callback_data: `config:groups:list:${page - 1}` });
+    if (results.length > RULE_PAGE_SIZE) nav.push({ text: '下一页', callback_data: `config:groups:list:${page + 1}` });
+    if (nav.length) rows.push(nav);
+    rows.push([{ text: '刷新', callback_data: `config:groups:list:${page}` },
+               { text: '返回主菜单', callback_data: 'config:menu' }]);
+  } else {
+    if (!/^-\d+$/.test(value) || value === String(env.ADMIN_GROUP_ID)) return;
+    const transitions = {
+      enable: ['pending', 'enabled'],
+      pause: ['enabled', 'paused'],
+      resume: ['paused', 'enabled']
+    };
+    // 按钮表示明确的状态变更。重复点击不会反向切换或改动话题 ID。
+    if (Object.hasOwn(transitions, action)) {
+      const [before, after] = transitions[action];
+      await db.prepare('UPDATE source_groups SET state = ? WHERE chat_id = ? AND state = ? AND bot_present = 1')
+        .bind(after, value, before).run();
+    } else if (!['view', 'leave', 'exit', 'remove', 'del'].includes(action)) return;
+    const readGroup = db.prepare(
+      'SELECT title, state, bot_present, membership_order FROM source_groups WHERE chat_id = ?'
+    ).bind(value);
+    let group = await readGroup.first();
+    if (group?.bot_present === 0 && (action === 'remove' || action === 'del')) {
+      const membership = group.membership_order.replace(':', '') || '0';
+      if (action === 'remove') {
+        return renderMenu(env, {
+          chatId, messageId,
+          text: `删除「<b>${escapeHtml(group.title || value)}</b>」的来源群记录？\n群 ID：<code>${value}</code>\n\n这会删除该群的转发设置和话题绑定。管理超级群里的原话题和历史消息会保留。`,
+          reply_markup: { inline_keyboard: [[
+            { text: '确认删除', callback_data: `config:groups:del:${value}:${page}:${membership}` },
+            { text: '取消', callback_data: `config:groups:view:${value}:${page}` }
+          ]] }
+        });
+      }
+      if (confirmedMembership === membership) {
+        const result = await db.prepare(
+          'DELETE FROM source_groups WHERE chat_id = ? AND bot_present = 0 AND membership_order = ?'
+        ).bind(value, group.membership_order).run();
+        if (result.meta.changes) {
+          return renderMenu(env, {
+            chatId, messageId,
+            text: `已删除「${escapeHtml(group.title || value)}」的来源群记录。`,
+            reply_markup: { inline_keyboard: [[
+              { text: '返回来源群列表', callback_data: 'config:groups:list:0' }
+            ]] }
+          });
+        }
+        group = await readGroup.first();
+      }
+      text += '\n群记录已变更，请重新核对。';
+    }
+    if (group?.bot_present === 1 && (action === 'leave' || action === 'exit')) {
+      // 确认按钮只对当前这次在群状态有效，重新入群后旧按钮作废。
+      const membership = group.membership_order.replace(':', '') || '0';
+      if (action === 'leave') {
+        return renderMenu(env, {
+          chatId, messageId,
+          text: `让 Bot 退出「<b>${escapeHtml(group.title || value)}</b>」？\n群 ID：<code>${value}</code>\n\n退出后需由群成员重新邀请。重新加入时会沿用原转发设置和话题。`,
+          reply_markup: { inline_keyboard: [[
+            { text: '确认退出', callback_data: `config:groups:exit:${value}:${page}:${membership}` },
+            { text: '取消', callback_data: `config:groups:view:${value}:${page}` }
+          ]] }
+        });
+      }
+      if (confirmedMembership !== membership) {
+        text += '\n在群状态已变更，请重新确认。';
+      } else {
+        let left = false;
+        try {
+          left = await telegramApi(env.BOT_TOKEN, 'leaveChat', { chat_id: value });
+        } catch (error) {
+          console.warn('来源群退群请求失败：', value, error.message);
+          text += '\n未收到退群成功确认，请刷新查看群状态。';
+        }
+        if (left) {
+          // 保留转发设置和话题，若此时已有新的成员事件，以事件结果为准。
+          await db.prepare(
+            'UPDATE source_groups SET bot_present = 0 WHERE chat_id = ? AND membership_order = ?'
+          ).bind(value, group.membership_order).run();
+        }
+        group = await readGroup.first();
+      }
+    }
+    if (group) {
+      text += `\n\n${escapeHtml(group.title || value)}\n群 ID：<code>${value}</code>\n状态：${sourceGroupStatus(group)}`;
+      if (group.bot_present === 1) {
+        const buttons = { pending: ['启用转发', 'enable'], enabled: ['暂停转发', 'pause'], paused: ['恢复转发', 'resume'] };
+        const [label, next] = buttons[group.state];
+        rows.push([{ text: label, callback_data: `config:groups:${next}:${value}:${page}` }]);
+        rows.push([{ text: '让 Bot 退出此群', callback_data: `config:groups:leave:${value}:${page}` }]);
+      } else if (group.bot_present === 0) {
+        text += `\n重新入群后：${SOURCE_GROUP_STATES[group.state]}`;
+        rows.push([{ text: '删除来源群记录', callback_data: `config:groups:remove:${value}:${page}` }]);
+      }
+    } else {
+      text += '\n群记录不存在。';
+    }
+    rows.push([{ text: '返回来源群列表', callback_data: `config:groups:list:${page}` }]);
+  }
+  await renderMenu(env, { chatId, messageId, text, reply_markup: { inline_keyboard: rows } });
 }
 
 async function showBaseMenu(
@@ -4682,6 +4857,16 @@ async function handleConfigCallback(
     '处理中…'
   );
 
+  if (action === 'groups') {
+    if (message.chat?.type === 'private' && String(message.chat.id) === chatId) {
+      if (['exit', 'del'].includes(key) && !message.reply_markup?.inline_keyboard?.some(
+        row => row.some(button => button.callback_data === callbackQuery.data)
+      )) return;
+      await handleSourceGroupMenu(chatId, message.message_id, key, value, extra, env, parts[5]);
+    }
+    return;
+  }
+
   if (action === 'menu') {
     await handleConfigMenu(
       chatId,
@@ -5158,6 +5343,180 @@ async function handleCallbackQuery(
 /*                               Update 入口                                    */
 /* -------------------------------------------------------------------------- */
 
+function isChatMemberPresent(member) {
+  if (member.status === 'restricted') return member.is_member;
+  return ['member', 'administrator', 'creator'].includes(member.status);
+}
+
+// 旧版未记录退群事件。向 Telegram 查询已有来源群，避免将已离开的群显示为转发中。
+async function reconcileSourceGroupMembers(env) {
+  const db = env.TG_BOT_DB;
+  const { results } = await db.prepare(
+    'SELECT chat_id FROM source_groups WHERE bot_present IS NULL'
+  ).all();
+  if (!results.length) return;
+  const bot = await telegramApi(env.BOT_TOKEN, 'getMe');
+  for (const { chat_id } of results) {
+    let present;
+    try {
+      const member = await telegramApi(env.BOT_TOKEN, 'getChatMember', { chat_id, user_id: bot.id });
+      present = isChatMemberPresent(member);
+    } catch (error) {
+      if (error.errorCode !== 403 || !/bot (was kicked|is not a member)/i.test(error.message)) {
+        console.warn('无法确认来源群成员状态：', chat_id, error.message);
+        continue;
+      }
+      present = false;
+    }
+    await db.prepare('UPDATE source_groups SET bot_present = ? WHERE chat_id = ? AND bot_present IS NULL')
+      .bind(Number(present), chat_id).run();
+  }
+}
+
+// 成员变更只更新在群状态。事件时间与同秒的更新 ID 用于忽略过期或重复的通知。
+async function recordSourceGroupMembership(membership, updateId, env) {
+  const chat = membership.chat;
+  const order = String(membership.date).padStart(10, '0') + ':' + String(updateId).padStart(12, '0');
+  // 延迟或重复的退群通知只更新已有记录，避免重新登记管理员已删除的群。
+  if (!isChatMemberPresent(membership.new_chat_member)) {
+    await env.TG_BOT_DB.prepare(
+      'UPDATE source_groups SET title = ?, bot_present = 0, membership_order = ? ' +
+      'WHERE chat_id = ? AND membership_order < ?'
+    ).bind(chat.title || String(chat.id), order, String(chat.id), order).run();
+    return;
+  }
+  await env.TG_BOT_DB.prepare(`
+    INSERT INTO source_groups (chat_id, title, state, bot_present, membership_order)
+    VALUES (?, ?, 'pending', 1, ?)
+    ON CONFLICT(chat_id) DO UPDATE SET
+      title = excluded.title,
+      bot_present = excluded.bot_present,
+      membership_order = excluded.membership_order
+    WHERE excluded.membership_order > source_groups.membership_order
+  `).bind(String(chat.id), chat.title || String(chat.id), order).run();
+}
+
+// 普通消息可以发现群，但延迟送达的消息不能撤销明确的退群事件。
+async function discoverSourceGroup(chat, env) {
+  const db = env.TG_BOT_DB;
+  const chatId = String(chat.id);
+  const title = chat.title || chatId;
+  const group = await db.prepare('SELECT title, state, topic_id, bot_present FROM source_groups WHERE chat_id = ?')
+    .bind(chatId).first();
+  if (group?.title === title && group.bot_present !== null) return group;
+  return db.prepare(
+    "INSERT INTO source_groups (chat_id, title, state, bot_present) VALUES (?, ?, 'pending', 1) " +
+    "ON CONFLICT(chat_id) DO UPDATE SET title = excluded.title, bot_present = COALESCE(source_groups.bot_present, 1) " +
+    "RETURNING state, topic_id, bot_present"
+  ).bind(chatId, title).first();
+}
+
+async function relaySourceGroupUpdate(update, env) {
+  const message = update.message;
+  if (message.left_chat_member) return;
+  const group = await discoverSourceGroup(message.chat, env);
+  if (group.bot_present !== 1 || group.state !== 'enabled') return;
+  if (message.has_protected_content || message.chat.has_protected_content) return;
+  if (message.from?.is_bot && !message.sender_chat) return;
+  if (detectMessageKind(message) === 'other' &&
+      !message.contact && !message.location && !message.venue &&
+      !message.dice && !message.poll) return;
+
+  const db = env.TG_BOT_DB;
+  const chatId = String(message.chat.id);
+  let topicId = group.topic_id;
+  if (!topicId) {
+    // 群里多条首发消息同时到达时，由一次请求建话题，其余由 Telegram 重送。
+    const now = Math.floor(Date.now() / 1000);
+    const claim = await db.prepare(
+      'UPDATE source_groups SET creating_at = ? ' +
+      "WHERE chat_id = ? AND bot_present = 1 AND state = 'enabled' AND topic_id IS NULL AND creating_at < ?"
+    ).bind(now, chatId, now - 120).run();
+    if (!claim.meta.changes) throw new Error('来源群话题正在创建');
+
+    try {
+      const topic = await telegramApi(env.BOT_TOKEN, 'createForumTopic', {
+        chat_id: env.ADMIN_GROUP_ID,
+        name: Array.from(message.chat.title || chatId).slice(0, 128).join('')
+      });
+      topicId = topic.message_thread_id;
+      await db.prepare(
+        'UPDATE source_groups SET topic_id = ?, creating_at = 0 WHERE chat_id = ?'
+      ).bind(topicId, chatId).run();
+    } catch (error) {
+      await db.prepare(
+        'UPDATE source_groups SET creating_at = 0 WHERE chat_id = ? AND creating_at = ?'
+      ).bind(chatId, now).run();
+      throw error;
+    }
+  }
+
+  if (!await claimUpdate(update.update_id, env)) return;
+  try {
+    await sendSourceGroupMessage(message, topicId, env);
+  } catch (error) {
+    const invalidTopic = isTopicInvalidError(error);
+    if (invalidTopic) {
+      await db.prepare(
+        'UPDATE source_groups SET topic_id = NULL WHERE chat_id = ? AND topic_id = ?'
+      ).bind(chatId, topicId).run();
+    } else if (error.errorCode === 400) {
+      // 例如原消息已删除，重送同一条更新也无法复制。
+      console.warn('群消息无法同步：', chatId, message.message_id, error.message);
+      return;
+    }
+    await db.prepare('DELETE FROM processed_updates WHERE update_id = ?')
+      .bind(String(update.update_id)).run();
+    throw error;
+  }
+}
+
+async function sendSourceGroupMessage(message, topicId, env) {
+  // 匿名管理员和以频道身份发言的消息，使用 Telegram 提供的公开聊天身份。
+  const sender = message.sender_chat || message.from;
+  const name = sender.title || [sender.first_name, sender.last_name].filter(Boolean).join(' ');
+  const label = sender.username ? `${name}（@${sender.username}）` : name;
+  const target = { chat_id: env.ADMIN_GROUP_ID, message_thread_id: topicId };
+  const copy = {
+    ...target,
+    from_chat_id: message.chat.id,
+    message_id: message.message_id
+  };
+  const prefix = label + '\n';
+  const body = message.text ?? message.caption ?? '';
+  const hasCaption = message.photo || message.video || message.document ||
+    message.animation || message.voice || message.audio;
+
+  if ((message.text || hasCaption) &&
+      prefix.length + body.length <= (message.text ? 4096 : 1024)) {
+    const entities = [
+      { type: 'bold', offset: 0, length: label.length },
+      ...(message.entities || message.caption_entities || []).map(entity => ({
+        ...entity, offset: entity.offset + prefix.length
+      }))
+    ];
+    if (message.text) {
+      await telegramApi(env.BOT_TOKEN, 'sendMessage', {
+        ...target, text: prefix + body, entities,
+        link_preview_options: { is_disabled: true }
+      });
+    } else {
+      await telegramApi(env.BOT_TOKEN, 'copyMessage', {
+        ...copy, caption: prefix + body, caption_entities: entities
+      });
+    }
+    return;
+  }
+
+  // 贴纸、位置或已达长度上限的消息，用回复关系将原内容与署名配对。
+  const header = await telegramApi(env.BOT_TOKEN, 'sendMessage', {
+    ...target, text: label
+  });
+  await telegramApi(env.BOT_TOKEN, 'copyMessage', {
+    ...copy, reply_parameters: { message_id: header.message_id }
+  });
+}
+
 async function handleUpdate(update, env) {
   const accepted = await claimUpdate(
     update?.update_id,
@@ -5186,6 +5545,10 @@ async function handleUpdate(update, env) {
       String(update.message.chat.id) ===
       String(env.ADMIN_GROUP_ID)
     ) {
+      // 来源群话题是单向同步，避免将管理员留言交给私聊中继。
+      if (update.message.message_thread_id && await env.TG_BOT_DB.prepare(
+        'SELECT 1 FROM source_groups WHERE topic_id = ?'
+      ).bind(update.message.message_thread_id).first()) return;
       await handleAdminReply(
         update.message,
         env
@@ -5319,6 +5682,23 @@ export default {
           status: 400
         }
       );
+    }
+
+    const membership = update.my_chat_member;
+    const chat = membership?.chat || update.message?.chat;
+    if ((chat?.type === 'group' || chat?.type === 'supergroup') &&
+        String(chat.id) !== String(env.ADMIN_GROUP_ID)) {
+      try {
+        if (membership) {
+          await recordSourceGroupMembership(membership, update.update_id, env);
+        } else {
+          await relaySourceGroupUpdate(update, env);
+        }
+        return new Response('OK');
+      } catch (error) {
+        console.error('来源群同步失败：', chat.id, error.message);
+        return new Response('Retry later', { status: 503 });
+      }
     }
 
     ctx.waitUntil(

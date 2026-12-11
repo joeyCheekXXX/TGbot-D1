@@ -1,0 +1,17 @@
+{
+  "name": "tgbot-d1",
+  "main": "TGbot-D1创新版本3.0.5.js",
+  "compatibility_date": "2026-12-11",
+  "workers_dev": true,
+  "vars": {
+    "ADMIN_IDS": "YOUR_TELEGRAM_USER_ID",
+    "ADMIN_GROUP_ID": "YOUR_TELEGRAM_GROUP_ID"
+  },
+  "d1_databases": [
+    {
+      "binding": "TG_BOT_DB",
+      "database_name": "tg-bot-db",
+      "database_id": "YOUR_D1_DATABASE_ID"
+    }
+  ]
+}
